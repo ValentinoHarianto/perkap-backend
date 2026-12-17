@@ -45,6 +45,11 @@ const ADMIN_EMAILS = parseList(process.env.ADMIN_EMAILS).length
 const STAFF_EMAILS = parseList(process.env.STAFF_EMAILS).length
   ? parseList(process.env.STAFF_EMAILS)
   : ['dina.pratiwi@unika.ac.id', 'staff.perkap@unika.ac.id'];
+// Akun Super Admin utama (di atas seluruh role, tidak dapat diubah/dihapus user lain)
+const SUPER_ADMIN_EMAILS = Array.from(
+  new Set(['valen1551dx@gmail.com', ...parseList(process.env.SUPER_ADMIN_EMAILS)])
+);
+const isSuperAdmin = (e) => SUPER_ADMIN_EMAILS.includes(String(e || '').trim().toLowerCase());
 
 const ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
@@ -60,15 +65,37 @@ if (!JWT_SECRET) console.warn('PERINGATAN: JWT_SECRET belum diisi. Login akan di
 // ================================================================
 // Database
 // ================================================================
-const pool = new Pool({
-  host: process.env.DB_HOST,
-  user: process.env.DB_USER,
-  password: process.env.DB_PASSWORD,
-  database: process.env.DB_NAME,
-  port: process.env.DB_PORT,
-  ssl: { rejectUnauthorized: false },
-  max: 3, // aman untuk serverless
-});
+const dbUrl = process.env.DATABASE_URL;
+const useDbSsl =
+  process.env.DB_SSL === 'true'
+    ? { rejectUnauthorized: false }
+    : process.env.DB_SSL === 'false'
+      ? false
+      : dbUrl && !dbUrl.includes('localhost') && !dbUrl.includes('127.0.0.1')
+        ? { rejectUnauthorized: false }
+        : false;
+
+const pool = new Pool(
+  dbUrl
+    ? {
+        connectionString: dbUrl,
+        ssl: useDbSsl,
+        max: 3, // aman untuk serverless
+        connectionTimeoutMillis: 10000,
+        idleTimeoutMillis: 10000,
+      }
+    : {
+        host: process.env.DB_HOST,
+        user: process.env.DB_USER,
+        password: process.env.DB_PASSWORD,
+        database: process.env.DB_NAME,
+        port: process.env.DB_PORT ? Number(process.env.DB_PORT) : 5432,
+        ssl: useDbSsl,
+        max: 3, // aman untuk serverless
+        connectionTimeoutMillis: 10000,
+        idleTimeoutMillis: 10000,
+      }
+);
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -299,7 +326,7 @@ const ready = (async () => {
   }
 })();
 
-app.use((req, res, next) => ready.then(() => next(), next));
+app.use('/api', (req, res, next) => ready.then(() => next(), next));
 
 // ================================================================
 // Token (HS256, tanpa dependensi tambahan)
@@ -401,7 +428,8 @@ app.post(
     const { email, name } = await verifyGoogleAccessToken(token);
     const isStudent = email.endsWith(STUDENT_DOMAIN);
     const isStaffOrAdmin = email.endsWith(STAFF_DOMAIN);
-    if (!isStudent && !isStaffOrAdmin) {
+    const superAdmin = isSuperAdmin(email);
+    if (!isStudent && !isStaffOrAdmin && !superAdmin) {
       throw new HttpError(
         403,
         'Akses ditolak! Login wajib menggunakan email resmi kampus (@student.unika.ac.id atau @unika.ac.id).'
@@ -410,10 +438,12 @@ app.post(
 
     const existing = await pool.query(`SELECT role, active FROM users WHERE email = $1`, [email]);
     const row = existing.rows[0];
-    if (row && row.active === 0) throw new HttpError(403, 'Akun Anda dinonaktifkan.');
+    if (row && row.active === 0 && !superAdmin) throw new HttpError(403, 'Akun Anda dinonaktifkan.');
 
     let role;
-    if (row && VALID_ROLES.includes(row.role)) {
+    if (superAdmin) {
+      role = 'admin';
+    } else if (row && VALID_ROLES.includes(row.role)) {
       role = row.role;
     } else {
       role = 'student';
@@ -422,9 +452,12 @@ app.post(
     }
 
     await pool.query(
-      `INSERT INTO users (email, name, role, unit) VALUES ($1, $2, $3, $4)
-       ON CONFLICT (email) DO UPDATE SET name = $2`,
-      [email, name || 'User Unika', role, 'Unika Soegijapranata']
+      `INSERT INTO users (email, name, role, unit, active) VALUES ($1, $2, $3, $4, 1)
+       ON CONFLICT (email) DO UPDATE
+       SET name = $2,
+           role = CASE WHEN $5 THEN 'admin' ELSE users.role END,
+           active = CASE WHEN $5 THEN 1 ELSE users.active END`,
+      [email, name || 'User Unika', role, superAdmin ? 'Super Admin Perkap' : 'Unika Soegijapranata', superAdmin]
     );
     await audit(email, `Login (${role})`, 'Auth', email);
 
@@ -698,7 +731,8 @@ async function overdueLoans() {
   return r.rows.filter((x) => isDateStr(x.borrowdate) && addDays(parseDay(x.borrowdate), maxDays(x.time)) < today);
 }
 
-const campusEmail = (e) => EMAIL_RE.test(e) && (e.endsWith(STUDENT_DOMAIN) || e.endsWith(STAFF_DOMAIN));
+const campusEmail = (e) =>
+  EMAIL_RE.test(e) && (e.endsWith(STUDENT_DOMAIN) || e.endsWith(STAFF_DOMAIN) || isSuperAdmin(e));
 
 app.post(
   '/api/borrowings/:id/followup',
@@ -891,6 +925,9 @@ app.put(
   wrap(async (req, res) => {
     const target = decodeURIComponent(req.params.email).toLowerCase();
     const { role, active, name, unit } = req.body || {};
+    if (isSuperAdmin(target) && (role !== undefined || active !== undefined)) {
+      throw new HttpError(403, 'Akun Super Admin utama tidak dapat diubah role atau dinonaktifkan.');
+    }
     if (target === req.user.email && (role !== undefined || active !== undefined)) {
       throw new HttpError(409, 'Anda tidak dapat mengubah role atau status akun Anda sendiri.');
     }
@@ -916,6 +953,7 @@ app.delete(
   authGuard('admin'),
   wrap(async (req, res) => {
     const target = decodeURIComponent(req.params.email).toLowerCase();
+    if (isSuperAdmin(target)) throw new HttpError(403, 'Akun Super Admin utama tidak dapat dihapus.');
     if (target === req.user.email) throw new HttpError(409, 'Anda tidak dapat menghapus akun Anda sendiri.');
     const r = await pool.query(`DELETE FROM users WHERE email = $1`, [target]);
     if (!r.rowCount) throw new HttpError(404, 'Pengguna tidak ditemukan.');
@@ -939,7 +977,15 @@ app.get(
 // ================================================================
 // Health check & error handler
 // ================================================================
-app.get('/', (req, res) => res.json({ ok: true, service: 'perkap-backend' }));
+app.get('/', (req, res) =>
+  res.json({
+    ok: true,
+    service: 'perkap-backend',
+    dbConfigured: Boolean(dbUrl || process.env.DB_HOST),
+    smtpConfigured: Boolean(transporter),
+    cronConfigured: Boolean(process.env.CRON_SECRET),
+  })
+);
 
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
@@ -956,7 +1002,7 @@ app.use((err, req, res, next) => {
 
 module.exports = app;
 
-if (process.env.NODE_ENV !== 'production') {
+if (!process.env.VERCEL && require.main === module) {
   const PORT = process.env.PORT || 5000;
   app.listen(PORT, () => {
     console.log(`Backend lokal berjalan di port ${PORT}`);

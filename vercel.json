@@ -1,15 +1,17 @@
 {
-  "version": 2,
-  "builds": [
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
     {
-      "src": "server.js",
-      "use": "@vercel/node"
+      "source": "/(.*)",
+      "destination": "/api"
     }
   ],
-  "routes": [
-    {
-      "src": "/(.*)",
-      "dest": "server.js"
+  "schedules": {
+    "overdue-reminders": {
+      "schedule": "0 8 * * *",
+      "timezone": "Asia/Jakarta",
+      "path": "/api/cron/overdue",
+      "requestMethod": "GET"
     }
-  ]
+  }
 }

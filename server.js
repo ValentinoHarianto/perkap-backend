@@ -80,7 +80,7 @@ const pool = new Pool(
     ? {
         connectionString: dbUrl,
         ssl: useDbSsl,
-        max: 3, // aman untuk serverless
+        max: 5, // aman untuk serverless & transaksi paralel
         connectionTimeoutMillis: 10000,
         idleTimeoutMillis: 10000,
       }
@@ -91,7 +91,7 @@ const pool = new Pool(
         database: process.env.DB_NAME,
         port: process.env.DB_PORT ? Number(process.env.DB_PORT) : 5432,
         ssl: useDbSsl,
-        max: 3, // aman untuk serverless
+        max: 5, // aman untuk serverless & transaksi paralel
         connectionTimeoutMillis: 10000,
         idleTimeoutMillis: 10000,
       }
@@ -219,6 +219,27 @@ const SEED = [
 
 const ready = (async () => {
   try {
+    // Fast-path cold start: jika skema & seed sudah tersedia, lewati 12+ query DDL berurutan
+    try {
+      const fast = await pool.query(`
+        SELECT
+          (SELECT COUNT(*)::int FROM services) AS svc_count,
+          EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'borrowings' AND column_name = 'serial'
+          ) AS has_serial,
+          EXISTS (
+            SELECT 1 FROM information_schema.tables
+            WHERE table_schema = 'public' AND table_name = 'audit_log'
+          ) AS has_audit
+      `);
+      if (fast.rows[0]?.svc_count > 0 && fast.rows[0]?.has_serial && fast.rows[0]?.has_audit) {
+        return;
+      }
+    } catch {
+      // Skema belum terbentuk — lanjut inisialisasi penuh
+    }
+
     await pool.query(`
       CREATE TABLE IF NOT EXISTS users (
         email TEXT PRIMARY KEY,

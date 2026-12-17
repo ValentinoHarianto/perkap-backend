@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS borrowings (
   serial TEXT,
   status TEXT,
   submittedAt TEXT,
+  rejection_reason TEXT,
   created_at TIMESTAMPTZ DEFAULT now()
 );
 

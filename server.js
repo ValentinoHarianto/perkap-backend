@@ -23,8 +23,8 @@ const CLIENT_ID =
 const STUDENT_DOMAIN = '@student.unika.ac.id';
 const STAFF_DOMAIN = '@unika.ac.id';
 const VALID_ROLES = ['student', 'staff', 'admin'];
-const VALID_STATUS = ['Pending Review', 'Disetujui', 'Ditolak', 'Dipinjam', 'Dikembalikan', 'In Maintenance'];
-const CLOSED = ['Ditolak', 'Dikembalikan'];
+const VALID_STATUS = ['Pending Review', 'Disetujui', 'Ditolak', 'Dipinjam', 'Dikembalikan', 'In Maintenance', 'Dibatalkan'];
+const CLOSED = ['Ditolak', 'Dikembalikan', 'Dibatalkan'];
 const TRANSITIONS = {
   'Pending Review': ['Disetujui', 'Ditolak'],
   Disetujui: ['Dipinjam', 'Ditolak'],
@@ -238,9 +238,13 @@ const ready = (async () => {
           EXISTS (
             SELECT 1 FROM information_schema.tables
             WHERE table_schema = 'public' AND table_name = 'photo_files'
-          ) AS has_photos
+          ) AS has_photos,
+          EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'borrowings' AND column_name = 'rejection_reason'
+          ) AS has_rejection_reason
       `);
-      if (fast.rows[0]?.svc_count > 0 && fast.rows[0]?.has_serial && fast.rows[0]?.has_audit && fast.rows[0]?.has_photos) {
+      if (fast.rows[0]?.svc_count > 0 && fast.rows[0]?.has_serial && fast.rows[0]?.has_audit && fast.rows[0]?.has_photos && fast.rows[0]?.has_rejection_reason) {
         return;
       }
     } catch {
@@ -331,6 +335,7 @@ const ready = (async () => {
     await pool.query(`ALTER TABLE borrowings ADD COLUMN IF NOT EXISTS file TEXT;`);
     await pool.query(`ALTER TABLE borrowings ADD COLUMN IF NOT EXISTS serial TEXT;`);
     await pool.query(`ALTER TABLE borrowings ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT now();`);
+    await pool.query(`ALTER TABLE borrowings ADD COLUMN IF NOT EXISTS rejection_reason TEXT;`);
     await pool.query(`ALTER TABLE maintenance ADD COLUMN IF NOT EXISTS photo_id TEXT;`);
     await pool.query(`ALTER TABLE handovers ADD COLUMN IF NOT EXISTS photo_id TEXT;`);
     await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS maintenance_open_serial ON maintenance (serial) WHERE resolved = false;`);
@@ -726,7 +731,7 @@ app.post(
 // ================================================================
 // 3. Peminjaman
 // ================================================================
-const BORROW_COLS = `id, email, service, borrowdate AS "borrowDate", purpose, file, serial, status, submittedat AS "submittedAt"`;
+const BORROW_COLS = `id, email, service, borrowdate AS "borrowDate", purpose, file, serial, status, submittedat AS "submittedAt", rejection_reason AS "rejectionReason"`;
 
 app.post(
   '/api/borrow',
@@ -848,14 +853,40 @@ app.get(
   })
 );
 
+// Batalkan pengajuan oleh peminjam sendiri (hanya saat masih Pending Review)
+app.post(
+  '/api/borrowings/:id/cancel',
+  authGuard(),
+  wrap(async (req, res) => {
+    const { id } = req.params;
+    const info = await withTx(async (c) => {
+      const cur = await c.query(`SELECT email, service, status FROM borrowings WHERE id = $1 FOR UPDATE`, [id]);
+      const b = cur.rows[0];
+      if (!b) throw new HttpError(404, 'Peminjaman tidak ditemukan.');
+      if (b.email !== req.user.email && req.user.role !== 'admin') {
+        throw new HttpError(403, 'Anda hanya dapat membatalkan pengajuan milik sendiri.');
+      }
+      if (b.status !== 'Pending Review') {
+        throw new HttpError(409, 'Pengajuan hanya dapat dibatalkan saat masih Menunggu Verifikasi.');
+      }
+      await c.query(`UPDATE borrowings SET status = 'Dibatalkan' WHERE id = $1`, [id]);
+      await c.query(`UPDATE services SET available = LEAST(available + 1, total) WHERE title = $1`, [b.service]);
+      return { service: b.service };
+    });
+    await audit(req.user.email, `Pengajuan dibatalkan oleh peminjam (${info.service})`, 'Borrowing', id);
+    res.json({ success: true, message: 'Pengajuan berhasil dibatalkan.' });
+  })
+);
+
 // Ubah status (petugas/admin) — transisi divalidasi, stok dipulihkan saat unit kembali / ditolak, kirim email otomatis saat Disetujui/Ditolak
 app.put(
   '/api/borrowings/:id/status',
   authGuard('staff', 'admin'),
   wrap(async (req, res) => {
     const { id } = req.params;
-    const { status } = req.body || {};
+    const { status, reason } = req.body || {};
     if (!VALID_STATUS.includes(status)) throw new HttpError(400, 'Status tidak valid.');
+    const cleanReason = typeof reason === 'string' ? reason.trim().slice(0, 500) : '';
 
     const info = await withTx(async (c) => {
       const cur = await c.query(`SELECT email, service, serial, borrowdate, status FROM borrowings WHERE id = $1 FOR UPDATE`, [id]);
@@ -864,13 +895,22 @@ app.put(
       if (!(TRANSITIONS[b.status] || []).includes(status)) {
         throw new HttpError(409, `Status tidak dapat diubah dari "${b.status}" ke "${status}".`);
       }
-      await c.query(`UPDATE borrowings SET status = $1 WHERE id = $2`, [status, id]);
+      if (status === 'Ditolak') {
+        await c.query(`UPDATE borrowings SET status = $1, rejection_reason = $2 WHERE id = $3`, [status, cleanReason || null, id]);
+      } else {
+        await c.query(`UPDATE borrowings SET status = $1 WHERE id = $2`, [status, id]);
+      }
       if (CLOSED.includes(status) && !CLOSED.includes(b.status)) {
         await c.query(`UPDATE services SET available = LEAST(available + 1, total) WHERE title = $1`, [b.service]);
       }
       return { from: b.status, email: b.email, service: b.service, serial: b.serial, borrowDate: b.borrowdate };
     });
-    await audit(req.user.email, `Status ${info.from} → ${status}`, 'Borrowing', id);
+    await audit(
+      req.user.email,
+      status === 'Ditolak' && cleanReason ? `Status ${info.from} → Ditolak (${cleanReason.slice(0, 120)})` : `Status ${info.from} → ${status}`,
+      'Borrowing',
+      id
+    );
 
     let emailSent = false;
     if ((status === 'Disetujui' || status === 'Ditolak') && info.email && campusEmail(info.email)) {
@@ -878,9 +918,10 @@ app.put(
       const subject = isApproved
         ? `Pengajuan Peminjaman Disetujui — ${info.service} (${id})`
         : `Pengajuan Peminjaman Ditolak — ${info.service} (${id})`;
+      const reasonBlock = cleanReason ? `\n\nAlasan Penolakan:\n${cleanReason}` : '';
       const text = isApproved
         ? `Yth. Peminjam,\n\nPengajuan peminjaman alat Anda telah DISETUJUI oleh Petugas Perkap.\n\nDetail Peminjaman:\n- ID Tiket: ${id}\n- Alat: ${info.service}\n- Nomor Seri Unit: ${info.serial || '-'}\n- Tanggal Pinjam: ${info.borrowDate || '-'}\n\nSilakan bawa KTM dan tunjukkan Tiket QR Anda di Gudang Perkap saat pengambilan unit.\n\nTerima kasih.\nUnit Perkap UNIKA`
-        : `Yth. Peminjam,\n\nMohon maaf, pengajuan peminjaman alat Anda (${info.service}, ID ${id}) belum dapat disetujui oleh Petugas Perkap.\n\nSilakan hubungi Unit Perkap UNIKA untuk informasi lebih lanjut atau ajukan kembali pada jadwal yang tersedia.\n\nTerima kasih.\nUnit Perkap UNIKA`;
+        : `Yth. Peminjam,\n\nMohon maaf, pengajuan peminjaman alat Anda (${info.service}, ID ${id}) belum dapat disetujui oleh Petugas Perkap.${reasonBlock}\n\nSilakan hubungi Unit Perkap UNIKA untuk informasi lebih lanjut atau ajukan kembali pada jadwal yang tersedia.\n\nTerima kasih.\nUnit Perkap UNIKA`;
       try {
         emailSent = await sendMail({ to: info.email, subject, text });
         if (emailSent) {

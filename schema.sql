@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS maintenance (
   item TEXT,
   issue TEXT,
   photo TEXT,
+  photo_id TEXT,
   status TEXT DEFAULT 'In Maintenance',
   loan_id TEXT,
   resolved BOOLEAN DEFAULT false,
@@ -62,7 +63,16 @@ CREATE TABLE IF NOT EXISTS handovers (
   activity TEXT,
   condition TEXT,
   photo TEXT,
+  photo_id TEXT,
   actor TEXT,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS photo_files (
+  id TEXT PRIMARY KEY,
+  filename TEXT,
+  content_type TEXT,
+  data BYTEA,
   created_at TIMESTAMPTZ DEFAULT now()
 );
 

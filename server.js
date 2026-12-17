@@ -36,6 +36,9 @@ const DAY = 86400000;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_PDF_BYTES = 3 * 1024 * 1024; // batas body Vercel ±4,5 MB (base64 menggembung 33%)
+const MAX_PHOTO_BYTES = Math.floor(1.5 * 1024 * 1024);
+const VALID_ICONS = ['box', 'bell', 'home', 'calendar', 'grid', 'settings', 'document', 'shield', 'users', 'chart'];
+const VALID_TONES = ['lavender', 'blue', 'gold', 'green', 'pink', 'gray'];
 
 // Role AWAL untuk user yang pertama kali login. Setelah tercatat di tabel users,
 // role dibaca dari database (bisa diubah admin lewat menu Kelola User).
@@ -231,9 +234,13 @@ const ready = (async () => {
           EXISTS (
             SELECT 1 FROM information_schema.tables
             WHERE table_schema = 'public' AND table_name = 'audit_log'
-          ) AS has_audit
+          ) AS has_audit,
+          EXISTS (
+            SELECT 1 FROM information_schema.tables
+            WHERE table_schema = 'public' AND table_name = 'photo_files'
+          ) AS has_photos
       `);
-      if (fast.rows[0]?.svc_count > 0 && fast.rows[0]?.has_serial && fast.rows[0]?.has_audit) {
+      if (fast.rows[0]?.svc_count > 0 && fast.rows[0]?.has_serial && fast.rows[0]?.has_audit && fast.rows[0]?.has_photos) {
         return;
       }
     } catch {
@@ -300,6 +307,14 @@ const ready = (async () => {
         created_at TIMESTAMPTZ DEFAULT now()
       );
 
+      CREATE TABLE IF NOT EXISTS photo_files (
+        id TEXT PRIMARY KEY,
+        filename TEXT,
+        content_type TEXT,
+        data BYTEA,
+        created_at TIMESTAMPTZ DEFAULT now()
+      );
+
       CREATE TABLE IF NOT EXISTS audit_log (
         id SERIAL PRIMARY KEY,
         actor TEXT,
@@ -316,6 +331,8 @@ const ready = (async () => {
     await pool.query(`ALTER TABLE borrowings ADD COLUMN IF NOT EXISTS file TEXT;`);
     await pool.query(`ALTER TABLE borrowings ADD COLUMN IF NOT EXISTS serial TEXT;`);
     await pool.query(`ALTER TABLE borrowings ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT now();`);
+    await pool.query(`ALTER TABLE maintenance ADD COLUMN IF NOT EXISTS photo_id TEXT;`);
+    await pool.query(`ALTER TABLE handovers ADD COLUMN IF NOT EXISTS photo_id TEXT;`);
     await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS maintenance_open_serial ON maintenance (serial) WHERE resolved = false;`);
     await pool.query(`CREATE INDEX IF NOT EXISTS borrowings_email_idx ON borrowings (email);`);
     await pool.query(`CREATE INDEX IF NOT EXISTS borrowings_status_idx ON borrowings (status);`);
@@ -511,13 +528,65 @@ app.get(
   })
 );
 
-// Ubah total_stock / available_stock (admin)
+// Tambah alat baru (admin)
+app.post(
+  '/api/services',
+  authGuard('admin'),
+  wrap(async (req, res) => {
+    const body = req.body || {};
+    const title = String(body.title || '').trim();
+    const category = String(body.category || '').trim();
+    const desc = String(body.desc || '').trim();
+    const time = String(body.time || 'Maks. 3 hari').trim();
+    const icon = VALID_ICONS.includes(body.icon) ? body.icon : 'box';
+    const tone = VALID_TONES.includes(body.tone) ? body.tone : 'lavender';
+    const total = Number(body.total);
+    const rawPrefix = String(body.prefix || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+    if (title.length < 2 || title.length > 120) throw new HttpError(400, 'Nama alat wajib diisi (2–120 karakter).');
+    if (category.length < 2 || category.length > 60) throw new HttpError(400, 'Kategori wajib diisi (2–60 karakter).');
+    if (!Number.isInteger(total) || total < 1 || total > 500) throw new HttpError(400, 'Jumlah stok awal harus bilangan bulat 1–500.');
+    if (time.length < 2 || time.length > 60) throw new HttpError(400, 'Durasi maksimal tidak valid.');
+
+    const created = await withTx(async (c) => {
+      const all = await c.query(`SELECT id, title, serials FROM services FOR UPDATE`);
+      if (all.rows.some((r) => String(r.title || '').toLowerCase() === title.toLowerCase())) {
+        throw new HttpError(409, 'Alat dengan nama tersebut sudah terdaftar.');
+      }
+      const existingSerials = all.rows.flatMap((r) => splitSerials(r.serials));
+      const prefix = rawPrefix.length >= 2 ? rawPrefix.slice(0, 8) : title.replace(/[^A-Za-z]/g, '').slice(0, 3).toUpperCase() || 'ALT';
+      const set = new Set(existingSerials);
+      const generated = [];
+      let n = 0;
+      while (generated.length < total) {
+        n += 1;
+        const candidate = `${prefix}-${String(n).padStart(3, '0')}`;
+        if (!set.has(candidate)) {
+          set.add(candidate);
+          generated.push(candidate);
+        }
+      }
+      const ins = await c.query(
+        `INSERT INTO services (title, category, icon, "desc", total, available, time, tone, serials)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         RETURNING *`,
+        [title, category, icon, (desc || 'Peralatan operasional kampus.').slice(0, 500), total, total, time, tone, generated.join(',')]
+      );
+      return ins.rows[0];
+    });
+
+    await audit(req.user.email, `Menambah alat baru (${total} unit)`, 'Inventory DB', created.title);
+    res.status(201).json({ success: true, service: formatService(created) });
+  })
+);
+
+// Ubah metadata alat atau total_stock / available_stock (admin)
 app.put(
   '/api/services/:id',
   authGuard('admin'),
   wrap(async (req, res) => {
     const id = parseInt(req.params.id, 10);
-    const { total, available } = req.body || {};
+    const { total, available, title, category, desc, time, icon, tone } = req.body || {};
     const out = await withTx(async (c) => {
       const r = await c.query(`SELECT * FROM services WHERE id = $1 FOR UPDATE`, [id]);
       const s = r.rows[0];
@@ -525,13 +594,42 @@ app.put(
       let serials = splitSerials(s.serials);
       let nextTotal = s.total;
       let nextAvailable = s.available;
+      let nextTitle = s.title;
+      let nextCategory = s.category;
+      let nextDesc = s.desc;
+      let nextTime = s.time;
+      let nextIcon = s.icon;
+      let nextTone = s.tone;
+
+      if (title !== undefined) {
+        const cleanTitle = String(title).trim();
+        if (cleanTitle.length < 2 || cleanTitle.length > 120) throw new HttpError(400, 'Nama alat harus 2–120 karakter.');
+        if (cleanTitle.toLowerCase() !== String(s.title).toLowerCase()) {
+          const dup = await c.query(`SELECT id FROM services WHERE LOWER(title) = LOWER($1) AND id <> $2`, [cleanTitle, id]);
+          if (dup.rowCount) throw new HttpError(409, 'Alat dengan nama tersebut sudah terdaftar.');
+        }
+        nextTitle = cleanTitle;
+      }
+      if (category !== undefined) {
+        const cleanCat = String(category).trim();
+        if (cleanCat.length < 2 || cleanCat.length > 60) throw new HttpError(400, 'Kategori harus 2–60 karakter.');
+        nextCategory = cleanCat;
+      }
+      if (desc !== undefined) nextDesc = String(desc).trim().slice(0, 500) || s.desc;
+      if (time !== undefined) {
+        const cleanTime = String(time).trim();
+        if (cleanTime.length < 2 || cleanTime.length > 60) throw new HttpError(400, 'Durasi maksimal tidak valid.');
+        nextTime = cleanTime;
+      }
+      if (icon !== undefined && VALID_ICONS.includes(icon)) nextIcon = icon;
+      if (tone !== undefined && VALID_TONES.includes(tone)) nextTone = tone;
 
       if (total !== undefined) {
         if (!Number.isInteger(total) || total < 1 || total > 500) throw new HttpError(400, 'total_stock harus 1–500.');
         const inUse = s.total - s.available;
         if (total < inUse) throw new HttpError(409, `Tidak bisa kurang dari jumlah unit yang sedang dipakai (${inUse}).`);
         if (total > serials.length) {
-          serials = serials.concat(nextSerials(s.title, serials, total - serials.length));
+          serials = serials.concat(nextSerials(nextTitle, serials, total - serials.length));
         } else if (total < serials.length) {
           const used = await usedSerials(c, s.title);
           for (let i = serials.length - 1; i >= 0 && serials.length > total; i -= 1) {
@@ -549,15 +647,53 @@ app.put(
         nextAvailable = available;
       }
 
-      await c.query(`UPDATE services SET total = $1, available = $2, serials = $3 WHERE id = $4`, [
-        nextTotal,
-        nextAvailable,
-        serials.join(','),
-        id,
-      ]);
-      return { title: s.title, from: `${s.total}/${s.available}`, to: `${nextTotal}/${nextAvailable}` };
+      await c.query(
+        `UPDATE services
+         SET title = $1, category = $2, "desc" = $3, time = $4, icon = $5, tone = $6, total = $7, available = $8, serials = $9
+         WHERE id = $10`,
+        [nextTitle, nextCategory, nextDesc, nextTime, nextIcon, nextTone, nextTotal, nextAvailable, serials.join(','), id]
+      );
+      if (nextTitle !== s.title) {
+        await c.query(`UPDATE borrowings SET service = $1 WHERE service = $2`, [nextTitle, s.title]);
+        await c.query(`UPDATE maintenance SET item = $1 WHERE item = $2`, [nextTitle, s.title]);
+      }
+      return { title: nextTitle, from: `${s.total}/${s.available}`, to: `${nextTotal}/${nextAvailable}`, metaEdited: title !== undefined || category !== undefined || desc !== undefined || time !== undefined };
     });
-    await audit(req.user.email, `Stok ${out.title} (total/tersedia): ${out.from} → ${out.to}`, 'Inventory DB', out.title);
+    await audit(
+      req.user.email,
+      out.metaEdited ? `Memperbarui detail & stok ${out.title} (${out.to})` : `Stok ${out.title} (total/tersedia): ${out.from} → ${out.to}`,
+      'Inventory DB',
+      out.title
+    );
+    res.json({ success: true });
+  })
+);
+
+// Hapus alat (admin) — hanya jika tidak ada peminjaman aktif / maintenance terbuka
+app.delete(
+  '/api/services/:id',
+  authGuard('admin'),
+  wrap(async (req, res) => {
+    const id = parseInt(req.params.id, 10);
+    const title = await withTx(async (c) => {
+      const r = await c.query(`SELECT id, title FROM services WHERE id = $1 FOR UPDATE`, [id]);
+      const s = r.rows[0];
+      if (!s) throw new HttpError(404, 'Alat tidak ditemukan.');
+      const activeLoans = await c.query(
+        `SELECT COUNT(*)::int AS cnt FROM borrowings WHERE service = $1 AND status <> ALL($2::text[])`,
+        [s.title, CLOSED]
+      );
+      if (activeLoans.rows[0].cnt > 0) {
+        throw new HttpError(409, 'Alat tidak dapat dihapus karena masih memiliki pengajuan atau peminjaman aktif.');
+      }
+      const activeMaint = await c.query(`SELECT COUNT(*)::int AS cnt FROM maintenance WHERE item = $1 AND resolved = false`, [s.title]);
+      if (activeMaint.rows[0].cnt > 0) {
+        throw new HttpError(409, 'Alat tidak dapat dihapus karena masih memiliki unit dalam perawatan.');
+      }
+      await c.query(`DELETE FROM services WHERE id = $1`, [id]);
+      return s.title;
+    });
+    await audit(req.user.email, `Menghapus alat dari katalog`, 'Inventory DB', title);
     res.json({ success: true });
   })
 );
@@ -712,7 +848,7 @@ app.get(
   })
 );
 
-// Ubah status (petugas/admin) — transisi divalidasi, stok dipulihkan saat unit kembali / ditolak
+// Ubah status (petugas/admin) — transisi divalidasi, stok dipulihkan saat unit kembali / ditolak, kirim email otomatis saat Disetujui/Ditolak
 app.put(
   '/api/borrowings/:id/status',
   authGuard('staff', 'admin'),
@@ -722,7 +858,7 @@ app.put(
     if (!VALID_STATUS.includes(status)) throw new HttpError(400, 'Status tidak valid.');
 
     const info = await withTx(async (c) => {
-      const cur = await c.query(`SELECT service, status FROM borrowings WHERE id = $1 FOR UPDATE`, [id]);
+      const cur = await c.query(`SELECT email, service, serial, borrowdate, status FROM borrowings WHERE id = $1 FOR UPDATE`, [id]);
       const b = cur.rows[0];
       if (!b) throw new HttpError(404, 'Peminjaman tidak ditemukan.');
       if (!(TRANSITIONS[b.status] || []).includes(status)) {
@@ -732,10 +868,31 @@ app.put(
       if (CLOSED.includes(status) && !CLOSED.includes(b.status)) {
         await c.query(`UPDATE services SET available = LEAST(available + 1, total) WHERE title = $1`, [b.service]);
       }
-      return { from: b.status };
+      return { from: b.status, email: b.email, service: b.service, serial: b.serial, borrowDate: b.borrowdate };
     });
     await audit(req.user.email, `Status ${info.from} → ${status}`, 'Borrowing', id);
-    res.json({ success: true, message: 'Status berhasil diperbarui' });
+
+    let emailSent = false;
+    if ((status === 'Disetujui' || status === 'Ditolak') && info.email && campusEmail(info.email)) {
+      const isApproved = status === 'Disetujui';
+      const subject = isApproved
+        ? `Pengajuan Peminjaman Disetujui — ${info.service} (${id})`
+        : `Pengajuan Peminjaman Ditolak — ${info.service} (${id})`;
+      const text = isApproved
+        ? `Yth. Peminjam,\n\nPengajuan peminjaman alat Anda telah DISETUJUI oleh Petugas Perkap.\n\nDetail Peminjaman:\n- ID Tiket: ${id}\n- Alat: ${info.service}\n- Nomor Seri Unit: ${info.serial || '-'}\n- Tanggal Pinjam: ${info.borrowDate || '-'}\n\nSilakan bawa KTM dan tunjukkan Tiket QR Anda di Gudang Perkap saat pengambilan unit.\n\nTerima kasih.\nUnit Perkap UNIKA`
+        : `Yth. Peminjam,\n\nMohon maaf, pengajuan peminjaman alat Anda (${info.service}, ID ${id}) belum dapat disetujui oleh Petugas Perkap.\n\nSilakan hubungi Unit Perkap UNIKA untuk informasi lebih lanjut atau ajukan kembali pada jadwal yang tersedia.\n\nTerima kasih.\nUnit Perkap UNIKA`;
+      try {
+        emailSent = await sendMail({ to: info.email, subject, text });
+        if (emailSent) {
+          await audit('System Mailer', `Email notifikasi ${status} terkirim`, 'Email Scheduler', `${id} → ${info.email}`);
+        }
+      } catch (err) {
+        console.error('Gagal kirim email notifikasi status:', err.message);
+        await audit('System Mailer', `Email notifikasi ${status} gagal (${err.message.slice(0, 80)})`, 'Email Scheduler', `${id} → ${info.email}`);
+      }
+    }
+
+    res.json({ success: true, message: 'Status berhasil diperbarui', emailSent });
   })
 );
 
@@ -806,6 +963,84 @@ app.get(
   })
 );
 
+// Uji koneksi & kirim email SMTP 1-klik (admin)
+app.post(
+  '/api/admin/test-smtp',
+  authGuard('admin'),
+  wrap(async (req, res) => {
+    if (!transporter) throw new HttpError(503, 'Server SMTP belum dikonfigurasi (SMTP_HOST kosong).');
+    const recipient = String((req.body || {}).to || req.user.email).trim().toLowerCase();
+    if (!EMAIL_RE.test(recipient)) throw new HttpError(400, 'Alamat email tujuan uji SMTP tidak valid.');
+    try {
+      await sendMail({
+        to: recipient,
+        subject: 'Uji Koneksi Email SMTP — PERKAP UNIKA',
+        text: `Halo,\n\nEmail ini dikirim dari Portal PERKAP UNIKA untuk memverifikasi bahwa konfigurasi SMTP produksi aktif dan berjalan normal.\n\nWaktu server (WIB): ${stamp()}\nDipicu oleh: ${req.user.email}\n\nUnit Perkap UNIKA`,
+      });
+    } catch (err) {
+      console.error('Gagal kirim email uji SMTP:', err.message);
+      throw new HttpError(502, `Pengiriman SMTP gagal: ${err.message}`);
+    }
+    await audit(req.user.email, 'Email uji SMTP berhasil terkirim', 'Email Scheduler', recipient);
+    res.json({ success: true, sent: true, to: recipient });
+  })
+);
+
+// ================================================================
+// 4b. Foto Bukti Kondisi Fisik (Handover & Maintenance)
+// ================================================================
+function isValidImageBuffer(buf, mime) {
+  if (!buf || buf.length < 12) return false;
+  if (mime === 'image/jpeg') return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  if (mime === 'image/png') return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  if (mime === 'image/webp') return buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+  return false;
+}
+
+app.post(
+  '/api/photos',
+  authGuard('staff', 'admin'),
+  wrap(async (req, res) => {
+    const { filename, dataUrl } = req.body || {};
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+      throw new HttpError(400, 'Format foto tidak valid (harus berupa gambar JPEG, PNG, atau WebP).');
+    }
+    const match = dataUrl.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
+    if (!match) throw new HttpError(400, 'Tipe gambar tidak didukung. Gunakan JPEG, PNG, atau WebP.');
+    const contentType = match[1];
+    const buf = Buffer.from(match[2], 'base64');
+    if (buf.length > MAX_PHOTO_BYTES) throw new HttpError(413, 'Ukuran foto melebihi batas maksimum 1,5 MB.');
+    if (!isValidImageBuffer(buf, contentType)) throw new HttpError(400, 'Isi file gambar rusak atau tidak sesuai format.');
+
+    const id = `PHO-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+    const safeName = String(filename || `${id}.jpg`).slice(0, 160);
+    await pool.query(`INSERT INTO photo_files (id, filename, content_type, data) VALUES ($1, $2, $3, $4)`, [
+      id,
+      safeName,
+      contentType,
+      buf,
+    ]);
+    res.status(201).json({ success: true, id, filename: safeName });
+  })
+);
+
+app.get(
+  '/api/photos/:id',
+  authGuard('staff', 'admin'),
+  wrap(async (req, res) => {
+    const r = await pool.query(`SELECT filename, content_type, data FROM photo_files WHERE id = $1`, [req.params.id]);
+    const p = r.rows[0];
+    if (!p) throw new HttpError(404, 'Foto bukti tidak ditemukan.');
+    const safeName = String(p.filename || 'bukti-kondisi.jpg').replace(/[^\w.\- ]/g, '_');
+    res.set({
+      'Content-Type': p.content_type || 'image/jpeg',
+      'Content-Disposition': `inline; filename="${safeName}"`,
+      'Cache-Control': 'private, max-age=3600',
+    });
+    res.send(p.data);
+  })
+);
+
 // ================================================================
 // 5. Maintenance
 // ================================================================
@@ -814,6 +1049,7 @@ const fmtMaintenance = (r) => ({
   item: r.item,
   issue: r.issue,
   photo: r.photo || '',
+  photoId: r.photo_id || undefined,
   reportedAt: stamp(r.created_at),
   status: r.status === 'Inspection' ? 'Inspection' : 'In Maintenance',
   loanId: r.loan_id || undefined,
@@ -832,13 +1068,20 @@ app.post(
   '/api/maintenance',
   authGuard('staff', 'admin'),
   wrap(async (req, res) => {
-    const { serial, item, issue, photo, loanId } = req.body || {};
+    const { serial, item, issue, photo, photoId, loanId } = req.body || {};
     if (!serial || !item || !issue) throw new HttpError(400, 'Data maintenance belum lengkap.');
     const ins = await pool.query(
-      `INSERT INTO maintenance (serial, item, issue, photo, status, loan_id)
-       VALUES ($1, $2, $3, $4, 'In Maintenance', $5)
+      `INSERT INTO maintenance (serial, item, issue, photo, photo_id, status, loan_id)
+       VALUES ($1, $2, $3, $4, $5, 'In Maintenance', $6)
        ON CONFLICT DO NOTHING RETURNING id`,
-      [String(serial).slice(0, 40), String(item).slice(0, 120), String(issue).slice(0, 1000), String(photo || '').slice(0, 200), loanId || null]
+      [
+        String(serial).slice(0, 40),
+        String(item).slice(0, 120),
+        String(issue).slice(0, 1000),
+        String(photo || '').slice(0, 200),
+        photoId ? String(photoId).slice(0, 80) : null,
+        loanId || null,
+      ]
     );
     if (ins.rowCount) await audit(req.user.email, 'ItemStock dikarantina: In Maintenance', 'Incident Log', serial);
     res.json({ success: true });
@@ -890,7 +1133,15 @@ app.get(
   wrap(async (req, res) => {
     const r = await pool.query(`SELECT * FROM handovers ORDER BY created_at DESC LIMIT 200`);
     res.json(
-      r.rows.map((x) => ({ time: stamp(x.created_at), id: x.loan_id, unit: x.unit, activity: x.activity, condition: x.condition, photo: x.photo || '' }))
+      r.rows.map((x) => ({
+        time: stamp(x.created_at),
+        id: x.loan_id,
+        unit: x.unit,
+        activity: x.activity,
+        condition: x.condition,
+        photo: x.photo || '',
+        photoId: x.photo_id || undefined,
+      }))
     );
   })
 );
@@ -899,11 +1150,19 @@ app.post(
   '/api/handovers',
   authGuard('staff', 'admin'),
   wrap(async (req, res) => {
-    const { id, unit, activity, condition, photo } = req.body || {};
+    const { id, unit, activity, condition, photo, photoId } = req.body || {};
     if (!id || !unit || !activity) throw new HttpError(400, 'Data handover belum lengkap.');
     await pool.query(
-      `INSERT INTO handovers (loan_id, unit, activity, condition, photo, actor) VALUES ($1, $2, $3, $4, $5, $6)`,
-      [String(id), String(unit).slice(0, 200), String(activity).slice(0, 60), String(condition || '').slice(0, 1000), String(photo || '').slice(0, 200), req.user.email]
+      `INSERT INTO handovers (loan_id, unit, activity, condition, photo, photo_id, actor) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        String(id),
+        String(unit).slice(0, 200),
+        String(activity).slice(0, 60),
+        String(condition || '').slice(0, 1000),
+        String(photo || '').slice(0, 200),
+        photoId ? String(photoId).slice(0, 80) : null,
+        req.user.email,
+      ]
     );
     await audit(req.user.email, `Handover: ${activity}`, 'Handover', id);
     res.json({ success: true });
